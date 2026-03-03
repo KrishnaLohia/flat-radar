@@ -1,0 +1,90 @@
+{
+  "search": {
+    "city": "Bengaluru",
+    "office": "Your office area",
+    "primary_area": "Indiranagar",
+    "primary_area_aliases": ["indiranagar", "indira nagar", "hal 2nd stage"],
+    "secondary_areas": ["domlur", "ulsoor", "cv raman nagar"],
+    "secondary_min_score": 55,
+    "reject_areas": ["electronic city", "whitefield", "sarjapur", "yelahanka", "kengeri"],
+    "search_keywords": [
+      "2bhk rent indiranagar",
+      "1bhk rent indiranagar",
+      "flat for rent indiranagar",
+      "2bhk rent domlur",
+      "1bhk rent domlur",
+      "2bhk rent ulsoor"
+    ],
+    "max_price_per_person": 25000,
+    "max_price_2bhk": 50000,
+    "max_price_1bhk": 25000
+  },
+  "scoring": {
+    "alert_threshold": 50,
+    "price_brackets_per_person": [
+      {"max": 13000, "points": 30},
+      {"max": 16000, "points": 25},
+      {"max": 19000, "points": 20},
+      {"max": 22000, "points": 15},
+      {"max": 25000, "points": 10}
+    ],
+    "property_type_points": {
+      "2bhk": 20,
+      "2 bhk": 20,
+      "1bhk": 10,
+      "1 bhk": 10
+    },
+    "area_points": {
+      "indiranagar": 20,
+      "indira nagar": 20,
+      "hal 2nd stage": 20,
+      "domlur": 18,
+      "ulsoor": 15,
+      "cv raman nagar": 12
+    },
+    "positive_keywords": {
+      "gated": 5,
+      "lift": 5,
+      "parking": 5,
+      "gym": 5,
+      "swimming pool": 5,
+      "fully furnished": 10,
+      "semi furnished": 5,
+      "power backup": 3,
+      "balcony": 2,
+      "vacant": 10,
+      "ready to move": 10,
+      "brand new": 8,
+      "brigade": 10,
+      "prestige": 10,
+      "sobha": 10
+    },
+    "negative_keywords": {
+      "family only": -30,
+      "no bachelors": -30,
+      "ladies only": -20,
+      "looking for flatmate": -40,
+      "flatmate required": -40,
+      "single room": -30,
+      "roommate wanted": -40
+    },
+    "max_positive_keyword_points": 30
+  },
+  "telegram": {
+    "bot_token": "YOUR_BOT_TOKEN_HERE",
+    "chat_id": "YOUR_CHAT_ID_HERE"
+  },
+  "groups": [
+    {"name": "Example Group", "url": "https://www.facebook.com/groups/example/"}
+  ],
+  "scraper": {
+    "headless": true,
+    "scroll_times": 8,
+    "delay_between_scrolls_sec": 3,
+    "delay_between_listings_sec": 2,
+    "cookies_file": "cookies.json"
+  },
+  "scheduler": {
+    "interval_hours": 3
+  }
+}
