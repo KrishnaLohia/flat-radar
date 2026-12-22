@@ -30,9 +30,19 @@ from urllib.parse import urlencode, quote_plus
 
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 
-from db import init_db, is_seen, save_listing, mark_alerted
+from db import (
+    ALERT_PENDING,
+    NOT_ALERTED,
+    get_pending_alerts,
+    init_db,
+    is_seen,
+    is_warned,
+    mark_alerted,
+    save_listing,
+    set_warned,
+)
 from scorer import score_listing, should_alert, format_score_breakdown, extract_price, detect_bhk
-from notifier import send_listing_alert, send_summary
+from notifier import send_listing_alert, send_summary, send_warning
 
 # ── Config ─────────────────────────────────────────────────────────────────
 
@@ -92,6 +102,80 @@ def save_cookies(context):
     with open(COOKIES_PATH, "w") as f:
         json.dump(cookies, f, indent=2)
     logger.info("Saved %d cookies to %s", len(cookies), COOKIES_PATH)
+
+
+def is_logged_in(context, page) -> bool:
+    """Open Facebook and check that the saved session still works."""
+    page.goto("https://www.facebook.com/", wait_until="domcontentloaded", timeout=30000)
+    random_delay(2, 1)
+    if "/login" in page.url or "/checkpoint" in page.url:
+        return False
+    if page.locator('input[name="pass"]').count() > 0:
+        return False
+    # c_user holds the account ID. Facebook clears it when a session ends.
+    cookies = context.cookies("https://www.facebook.com/")
+    return any(c["name"] == "c_user" for c in cookies)
+
+
+# ── Recording and alerting ─────────────────────────────────────────────────
+
+# Listings met in this dry run. Dry runs never write to the database, so the
+# same listings can still alert in a real run.
+_dry_run_seen: set[str] = set()
+
+
+def already_seen(listing_id: str) -> bool:
+    return listing_id in _dry_run_seen or is_seen(listing_id)
+
+
+def remember(listing: dict, dry_run: bool, alerted: int = NOT_ALERTED):
+    if dry_run:
+        _dry_run_seen.add(listing["id"])
+    else:
+        save_listing(listing, alerted)
+
+
+def record_and_alert(listing: dict, dry_run: bool) -> bool:
+    """Store a scored listing and alert if it's good enough. True if alerted."""
+    if not should_alert(listing):
+        remember(listing, dry_run)
+        return False
+
+    # Saved as pending first, so a failed alert is retried on the next run
+    remember(listing, dry_run, ALERT_PENDING)
+    breakdown = format_score_breakdown(listing)
+    if dry_run:
+        logger.info("[DRY RUN] Would alert: %s | %s", breakdown, listing["url"])
+        return True
+
+    logger.info("ALERT: Sending Telegram notification for %s", listing["id"])
+    if not send_listing_alert(listing, breakdown):
+        return False
+    mark_alerted(listing["id"])
+    return True
+
+
+def retry_pending_alerts() -> int:
+    """Resend alerts that Telegram didn't accept earlier. Returns how many sent."""
+    sent = 0
+    for listing in get_pending_alerts():
+        score_listing(listing)  # restores bhk and price_share for the message
+        if send_listing_alert(listing, format_score_breakdown(listing)):
+            mark_alerted(listing["id"])
+            sent += 1
+    return sent
+
+
+def warn_once(name: str, text: str, dry_run: bool):
+    """Report a problem on Telegram once, until clear_warning() is called."""
+    logger.error(text)
+    if not dry_run and not is_warned(name) and send_warning(text):
+        set_warned(name, True)
+
+
+def clear_warning(name: str, dry_run: bool):
+    if not dry_run:
+        set_warned(name, False)
 
 
 # ── Login flow ─────────────────────────────────────────────────────────────
@@ -309,9 +393,9 @@ def fetch_listing_detail(page, url: str) -> str:
 
 # ── Main scrape loop ────────────────────────────────────────────────────────
 
-def scrape_keyword(page, keyword: str, dry_run: bool = False) -> tuple[int, int]:
+def scrape_keyword(page, keyword: str, dry_run: bool = False) -> tuple[int, int, int]:
     """
-    Scrape one search keyword. Returns (total_seen, total_alerted).
+    Scrape one search keyword. Returns (total_found, total_new, total_alerted).
     """
     url = build_search_url(keyword, SEARCH_CFG["city"])
     logger.info("Searching: %s  →  %s", keyword, url)
@@ -320,7 +404,7 @@ def scrape_keyword(page, keyword: str, dry_run: bool = False) -> tuple[int, int]
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
     except PlaywrightTimeout:
         logger.warning("Timeout loading search URL for '%s'. Skipping.", keyword)
-        return 0, 0
+        return 0, 0, 0
 
     random_delay(SCRAPER_CFG["delay_between_scrolls_sec"], 1)
 
@@ -360,7 +444,7 @@ def scrape_keyword(page, keyword: str, dry_run: bool = False) -> tuple[int, int]
         if not listing:
             continue
 
-        if is_seen(listing["id"]):
+        if already_seen(listing["id"]):
             logger.debug("Already seen listing %s", listing["id"])
             continue
 
@@ -384,23 +468,10 @@ def scrape_keyword(page, keyword: str, dry_run: bool = False) -> tuple[int, int]
         listing["score"] = score_listing(listing)
         logger.info("Score: %d  (threshold: %d)", listing["score"], CONFIG["scoring"]["alert_threshold"])
 
-        # Save to DB
-        save_listing(listing)
+        if record_and_alert(listing, dry_run):
+            alerted_count += 1
 
-        # Alert if good enough
-        if should_alert(listing):
-            breakdown = format_score_breakdown(listing)
-            logger.info("ALERT: Sending Telegram notification for listing %s", listing["id"])
-            if not dry_run:
-                ok = send_listing_alert(listing, breakdown)
-                if ok:
-                    mark_alerted(listing["id"])
-                    alerted_count += 1
-            else:
-                logger.info("[DRY RUN] Would send alert: %s", breakdown)
-                alerted_count += 1
-
-    return seen_count, alerted_count
+    return len(cards), seen_count, alerted_count
 
 
 # ── Group scraping ───────────────────────────────────────────────────────
@@ -408,7 +479,7 @@ def scrape_keyword(page, keyword: str, dry_run: bool = False) -> tuple[int, int]
 def ensure_group_member(page, group_name: str) -> bool:
     """
     Check if the current FB account is a member of the group.
-    If not, click the 'Join group' button to request membership.
+    If not, and scraper.auto_join_groups is on, click 'Join group' to request it.
     Returns True if we appear to have access to posts.
     """
     body_text = page.inner_text("body")[:2000].lower()
@@ -416,6 +487,10 @@ def ensure_group_member(page, group_name: str) -> bool:
     # Already a member — check for typical member indicators
     if "join group" not in body_text:
         return True
+
+    if not SCRAPER_CFG.get("auto_join_groups", False):
+        logger.info("Not a member of '%s'. Join it on Facebook to include it.", group_name)
+        return False
 
     # Try clicking the Join button
     try:
@@ -511,12 +586,12 @@ def fetch_commerce_listing_detail(page, listing_url: str) -> dict:
     return result
 
 
-def scrape_group(page, group: dict, dry_run: bool = False) -> tuple[int, int]:
+def scrape_group(page, group: dict, dry_run: bool = False) -> tuple[int, int, int]:
     """
     Scrape a Facebook Group for rental posts.
     Handles both traditional discussion posts AND Buy & Sell (commerce) listings.
     group dict has 'name' and 'url' keys.
-    Returns (total_seen, total_alerted).
+    Returns (total_found, total_new, total_alerted).
     """
     name = group["name"]
     url = group["url"]
@@ -526,14 +601,14 @@ def scrape_group(page, group: dict, dry_run: bool = False) -> tuple[int, int]:
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
     except PlaywrightTimeout:
         logger.warning("Timeout loading group '%s'. Skipping.", name)
-        return 0, 0
+        return 0, 0, 0
 
     random_delay(3, 1)
 
-    # Ensure we're a member — auto-join if not
+    # Ensure we're a member — joins only if auto_join_groups is on
     if not ensure_group_member(page, name):
-        logger.info("Skipping group '%s' — not yet a member (pending approval).", name)
-        return 0, 0
+        logger.info("Skipping group '%s' — not a member.", name)
+        return 0, 0, 0
 
     # Scroll to load content
     for i in range(8):
@@ -610,7 +685,7 @@ def scrape_group(page, group: dict, dry_run: bool = False) -> tuple[int, int]:
         else:
             post_id = "grp_" + hashlib.md5(text[:200].encode()).hexdigest()[:12]
 
-        if is_seen(post_id):
+        if already_seen(post_id):
             continue
 
         price = extract_price(text)
@@ -638,7 +713,7 @@ def scrape_group(page, group: dict, dry_run: bool = False) -> tuple[int, int]:
         if price:
             max_allowed = SEARCH_CFG["max_price_2bhk"] if bhk == "2bhk" else SEARCH_CFG["max_price_1bhk"]
             if price > max_allowed:
-                save_listing({**listing, "score": 0})
+                remember({**listing, "score": 0}, dry_run)
                 continue
 
         seen_count += 1
@@ -646,26 +721,15 @@ def scrape_group(page, group: dict, dry_run: bool = False) -> tuple[int, int]:
         logger.info("Group post: %s | ₹%s | Score: %d | %s",
                      post_id, price, listing["score"], title[:40])
 
-        save_listing(listing)
-
-        if should_alert(listing):
-            breakdown = format_score_breakdown(listing)
-            logger.info("ALERT: Group post %s", post_id)
-            if not dry_run:
-                ok = send_listing_alert(listing, breakdown)
-                if ok:
-                    mark_alerted(post_id)
-                    alerted_count += 1
-            else:
-                logger.info("[DRY RUN] Would alert: %s", breakdown)
-                alerted_count += 1
+        if record_and_alert(listing, dry_run):
+            alerted_count += 1
 
     # Process commerce listings (need to visit detail pages)
     for item in commerce[:20]:  # cap at 20 per group to avoid rate limits
         cid = item["commerceId"]
         post_id = "com_" + cid
 
-        if is_seen(post_id):
+        if already_seen(post_id):
             continue
 
         listing_url = f"https://www.facebook.com/commerce/listing/{cid}/"
@@ -690,7 +754,7 @@ def scrape_group(page, group: dict, dry_run: bool = False) -> tuple[int, int]:
         if price:
             max_allowed = SEARCH_CFG["max_price_2bhk"] if bhk == "2bhk" else SEARCH_CFG["max_price_1bhk"]
             if price > max_allowed:
-                save_listing({**listing, "score": 0})
+                remember({**listing, "score": 0}, dry_run)
                 continue
 
         seen_count += 1
@@ -698,29 +762,25 @@ def scrape_group(page, group: dict, dry_run: bool = False) -> tuple[int, int]:
         logger.info("Commerce: %s | ₹%s | Score: %d | %s",
                      post_id, price, listing["score"], title[:40])
 
-        save_listing(listing)
+        if record_and_alert(listing, dry_run):
+            alerted_count += 1
 
-        if should_alert(listing):
-            breakdown = format_score_breakdown(listing)
-            logger.info("ALERT: Commerce listing %s", post_id)
-            if not dry_run:
-                ok = send_listing_alert(listing, breakdown)
-                if ok:
-                    mark_alerted(post_id)
-                    alerted_count += 1
-            else:
-                logger.info("[DRY RUN] Would alert: %s", breakdown)
-                alerted_count += 1
-
-    return seen_count, alerted_count
+    return len(raw_items), seen_count, alerted_count
 
 
 def run(dry_run: bool = False):
     """Main scraper run: iterate over all search keywords and groups."""
     init_db()
+    _dry_run_seen.clear()
 
+    total_found = 0
     total_scraped = 0
     total_alerted = 0
+
+    if not dry_run:
+        resent = retry_pending_alerts()
+        if resent:
+            logger.info("Sent %d alerts that failed earlier", resent)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -741,8 +801,10 @@ def run(dry_run: bool = False):
         # Load saved session cookies
         cookies_loaded = load_cookies(context)
         if not cookies_loaded:
-            logger.error(
-                "Cannot proceed without cookies. Run: python scraper.py --login"
+            warn_once(
+                "login",
+                "Cannot proceed without cookies. Run: python scraper.py --login",
+                dry_run,
             )
             browser.close()
             return
@@ -756,9 +818,22 @@ def run(dry_run: bool = False):
             });
         """)
 
+        # Stop before searching if logged out, and keep the old cookies file as is
+        if not is_logged_in(context, page):
+            warn_once(
+                "login",
+                "Your Facebook login has expired, so no flats are being checked. "
+                "Run: python scraper.py --login",
+                dry_run,
+            )
+            browser.close()
+            return
+        clear_warning("login", dry_run)
+
         for keyword in SEARCH_CFG["search_keywords"]:
             try:
-                scraped, alerted = scrape_keyword(page, keyword, dry_run=dry_run)
+                found, scraped, alerted = scrape_keyword(page, keyword, dry_run=dry_run)
+                total_found += found
                 total_scraped += scraped
                 total_alerted += alerted
                 # Pause between keyword searches
@@ -769,7 +844,8 @@ def run(dry_run: bool = False):
         # Scrape Facebook Groups
         for group in CONFIG.get("groups", []):
             try:
-                scraped, alerted = scrape_group(page, group, dry_run=dry_run)
+                found, scraped, alerted = scrape_group(page, group, dry_run=dry_run)
+                total_found += found
                 total_scraped += scraped
                 total_alerted += alerted
                 random_delay(5, 2)
@@ -779,6 +855,16 @@ def run(dry_run: bool = False):
         # Save updated cookies (session may have refreshed)
         save_cookies(context)
         browser.close()
+
+    if total_found == 0:
+        warn_once(
+            "no_listings",
+            "The last run found no listings at all. Facebook may have changed its "
+            "pages or blocked the search. Run: python check.py",
+            dry_run,
+        )
+    else:
+        clear_warning("no_listings", dry_run)
 
     logger.info(
         "Run complete. Scraped: %d new listings, Alerted: %d",
@@ -801,7 +887,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Scrape and score but do not send Telegram alerts",
+        help="Scrape and score, but send no alerts and save nothing",
     )
     args = parser.parse_args()
 

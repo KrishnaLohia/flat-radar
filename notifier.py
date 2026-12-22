@@ -5,6 +5,7 @@ Sends a formatted message to your Telegram chat when a good listing is found.
 Uses the Telegram Bot HTTP API (no extra library needed beyond requests).
 """
 
+import html
 import json
 import os
 import logging
@@ -92,10 +93,17 @@ def send_listing_alert(listing: dict, breakdown: str = "") -> bool:
     if len(desc) > 300:
         desc = desc[:297] + "..."
 
+    # Escape listing text: a stray < or & makes Telegram reject the whole message
+    title = html.escape((listing.get("title") or "Listing")[:100])
+    location = html.escape((listing.get("location") or "Location unknown")[:100])
+    desc = html.escape(desc)
+    breakdown = html.escape(breakdown)
+    link = html.escape(listing.get("url", ""))
+
     caption = (
-        f"<b>🏠 New Rental — {listing.get('title', 'Listing')}</b>\n\n"
+        f"<b>🏠 New Rental — {title}</b>\n\n"
         f"💰 <b>{price_str}</b>\n"
-        f"📍 {listing.get('location', 'Location unknown')}\n"
+        f"📍 {location}\n"
         f"⭐ Score: <b>{score}/100</b>  [{bar}]\n"
     )
 
@@ -105,7 +113,7 @@ def send_listing_alert(listing: dict, breakdown: str = "") -> bool:
     if desc:
         caption += f"\n<i>{desc}</i>\n"
 
-    caption += f"\n<a href=\"{listing.get('url', '')}\">View on Facebook →</a>"
+    caption += f"\n<a href=\"{link}\">View on Facebook →</a>"
 
     # Try with photo first, fall back to text-only
     image_url = listing.get("image_url", "")
@@ -125,6 +133,11 @@ def send_summary(total_scraped: int, total_alerted: int):
         f"Alerted: {total_alerted} new matches"
     )
     _send_message(msg)
+
+
+def send_warning(text: str) -> bool:
+    """Tell the user the bot needs attention."""
+    return _send_message(f"<b>⚠️ FlatRadar needs attention</b>\n\n{html.escape(text)}")
 
 
 def test_connection() -> bool:

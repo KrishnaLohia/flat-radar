@@ -7,8 +7,13 @@ It runs on your own computer, with your own Facebook account and your own Telegr
 ## Before you start
 
 - **Your Facebook account could be restricted.** Facebook limits automated scraping, and this tool automates a browser signed in as you. Don't use an account you can't afford to lose.
-- **It asks to join groups for you.** If you list a group you aren't in, it clicks "Join group".
 - **Never share `cookies.json` or `config.json`.** The first gives access to your Facebook account, and the second holds your Telegram bot token. Git ignores both files.
+
+## Set it up with an AI agent
+
+If you use a coding agent that runs on your own computer, such as Claude Code, give it this repo's link and say "set this up for me". [AGENTS.md](AGENTS.md) tells it what to do. You'll still create the Telegram bot and log in to Facebook yourself.
+
+To do it by hand, follow the steps below.
 
 ## What you need
 
@@ -57,7 +62,8 @@ Edit `config.json`:
 | `search.max_price_1bhk`, `search.max_price_2bhk` | Highest total monthly rent for each type |
 | `scoring.area_points` | Points for each area. Use the same areas as above, in lowercase. |
 | `scoring.price_brackets_per_person` | Points by monthly rent. A 2BHK is assumed to be split between two people. |
-| `groups` | Facebook groups to check. Replace the example, or use `[]` for none. |
+| `groups` | Facebook groups to check. Replace the example, or use `[]` for none. Groups you aren't in are skipped. |
+| `scraper.auto_join_groups` | Leave as `false`, or use `true` to have it ask to join groups you aren't in |
 
 Then check that Telegram works. You should get a message from your bot:
 
@@ -73,6 +79,14 @@ python scraper.py --login
 
 A browser opens. Log in, open Marketplace, wait for it to load, then press Enter in the terminal. Your session is saved to `cookies.json`.
 
+### 5. Check everything
+
+```bash
+python check.py
+```
+
+This checks your config, Telegram and Facebook login, and tells you how to fix anything that's wrong.
+
 ## Run it
 
 Try it once without sending alerts:
@@ -81,13 +95,15 @@ Try it once without sending alerts:
 python scraper.py --dry-run
 ```
 
-Listings found in a dry run are saved as seen, so you won't be alerted about them later. Delete `rentals.db` to start fresh.
+A dry run saves nothing, so the same listings can still alert you later.
 
 Then leave it running. It checks every 3 hours, for as long as your computer is on and awake:
 
 ```bash
 python scheduler.py
 ```
+
+It messages you on Telegram if your Facebook login expires or a run finds nothing at all. If an alert can't be sent, it tries again on later runs for up to 3 days.
 
 | Command | What it does |
 | --- | --- |
@@ -107,6 +123,8 @@ Each listing gets points for price, 1BHK or 2BHK, area and features such as park
 
 ## If something goes wrong
 
+Run `python check.py` first.
+
 | Problem | Try this |
 | --- | --- |
 | `config.json` not found | Do step 3 |
@@ -116,3 +134,7 @@ Each listing gets points for price, 1BHK or 2BHK, area and features such as park
 | Listings found but no alerts | Lower `scoring.alert_threshold`, or add more areas |
 
 It's built for Bengaluru. Another city would need code changes as well as a new config.
+
+## Licence
+
+[MIT](LICENSE)

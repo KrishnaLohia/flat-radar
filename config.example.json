@@ -79,6 +79,7 @@
   ],
   "scraper": {
     "headless": true,
+    "auto_join_groups": false,
     "scroll_times": 8,
     "delay_between_scrolls_sec": 3,
     "delay_between_listings_sec": 2,
